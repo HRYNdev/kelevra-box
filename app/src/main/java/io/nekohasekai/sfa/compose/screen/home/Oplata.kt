@@ -27,6 +27,8 @@ data class OplataInfo(
     val zhdet: Boolean = false,
     /** Последняя заявка закрыта отказом, новой нет. Старый сервер поля не шлёт — false. */
     val otkaz: Boolean = false,
+    /** Срок пробный: человек ещё не платил. Старый сервер поля не шлёт — false. */
+    val probnyy: Boolean = false,
     /** Подтверждённые оплаты, свежие первыми; нет — пусто. */
     val istoriya: List<OplataZapis> = emptyList(),
 )
@@ -50,6 +52,7 @@ fun razobratOplatu(json: JSONObject): OplataInfo? {
         srokMs = srokMillis(json.optString("srok")),
         zhdet = json.optBoolean("zhdet"),
         otkaz = !json.optBoolean("zhdet") && json.optBoolean("otkaz"),
+        probnyy = json.optBoolean("probnyy"),
         istoriya = razobratIstoriyu(json),
     )
 }
@@ -115,6 +118,9 @@ enum class ZagolovokOplaty {
     /** «Оплачено до ДД.ММ». */
     OplachenoDo,
 
+    /** «Пробный период до ДД.ММ» — срок пробный, оплаты ещё не было. */
+    ProbnyjDo,
+
     /** «Подписка до ДД.ММ» — срок на исходе. */
     PodpiskaDo,
 
@@ -143,6 +149,7 @@ fun vidOplaty(info: OplataInfo, nowMs: Long): VidOplaty {
     val srok = srokOplaty(info.srokMs, nowMs)
     val zagolovok = when {
         srok == SrokOplaty.Konchilsya -> ZagolovokOplaty.Zakonchilas
+        info.probnyy && info.srokMs > 0L -> ZagolovokOplaty.ProbnyjDo
         srok == SrokOplaty.Skoro -> ZagolovokOplaty.PodpiskaDo
         info.srokMs > 0L -> ZagolovokOplaty.OplachenoDo
         else -> ZagolovokOplaty.KakBylo
