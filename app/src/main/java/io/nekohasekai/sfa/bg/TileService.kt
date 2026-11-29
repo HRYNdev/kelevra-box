@@ -76,6 +76,7 @@ class TileService :
     }
 
     private fun toggleService() {
+        if (!userUnlocked()) return
         when (connection.status) {
             Status.Stopped -> BoxService.start()
             Status.Started -> BoxService.stop("человек: плитка")

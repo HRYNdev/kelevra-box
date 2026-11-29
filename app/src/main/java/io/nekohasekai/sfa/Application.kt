@@ -2,6 +2,7 @@ package io.nekohasekai.sfa
 
 import android.app.Application
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.os.PowerManager
+import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import io.nekohasekai.libbox.Libbox
 import io.nekohasekai.libbox.SetupOptions
@@ -18,6 +20,8 @@ import io.nekohasekai.sfa.bg.CrashReportManager
 import io.nekohasekai.sfa.bg.KLog
 import io.nekohasekai.sfa.bg.LogUploadWork
 import io.nekohasekai.sfa.bg.OOMReportManager
+import io.nekohasekai.sfa.bg.Razblokirovka
+import io.nekohasekai.sfa.bg.RazovyyZapusk
 import io.nekohasekai.sfa.bg.UpdateProfileWork
 import io.nekohasekai.sfa.constant.Bugs
 import io.nekohasekai.sfa.database.Settings
@@ -90,8 +94,68 @@ class Application : Application() {
         // не касается.
         HookStatusClient.register(this)
 
+        // Всё, что читает Room (настройки) или шифрованное хранилище, — только после
+        // разблокировки (первого PIN): процесс может подняться до неё (плитка directBootAware),
+        // и тогда любое такое обращение — SQLiteCantOpenDatabaseException и падение процесса,
+        // после которого служба не поднималась до ручного запуска (29.11.2026, OxygenOS 16).
+        // Пока заперто — ждём ACTION_USER_UNLOCKED; BootReceiver (BOOT_COMPLETED приходит
+        // уже после разблокировки) тоже дёргает [poprobovatPosleRazblokirovki].
+        if (!Razblokirovka.da(this)) {
+            KLog.i("Application", "телефон ещё не разблокирован — базу и хранилище не трогаю, отложенный запуск после разблокировки")
+            val ozhidanie = object : BroadcastReceiver() {
+                override fun onReceive(context: Context, intent: Intent) {
+                    if (poprobovatPosleRazblokirovki()) runCatching { unregisterReceiver(this) }
+                }
+            }
+            ContextCompat.registerReceiver(
+                this,
+                ozhidanie,
+                IntentFilter(Intent.ACTION_USER_UNLOCKED),
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            // Разблокировка могла случиться между проверкой и подпиской.
+            if (poprobovatPosleRazblokirovki()) runCatching { unregisterReceiver(ozhidanie) }
+        } else {
+            poprobovatPosleRazblokirovki()
+        }
+
+        if (Vendor.isPerAppProxyAvailable()) {
+            registerReceiver(
+                AppChangeReceiver(),
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_PACKAGE_ADDED)
+                    addAction(Intent.ACTION_PACKAGE_REPLACED)
+                    addDataScheme("package")
+                },
+            )
+        }
+    }
+
+    private val posleRazblokirovki = RazovyyZapusk({ Razblokirovka.da(this) }) { zapustitPosleRazblokirovki() }
+
+    /** true — разблокировано и отложенный запуск прошёл (или уже шёл); false — ещё заперто. */
+    fun poprobovatPosleRazblokirovki(): Boolean = posleRazblokirovki.poprobovat()
+
+    private fun zapustitPosleRazblokirovki() {
+        // Каталоги берём заново: до разблокировки внешнего каталога нет (getExternalFilesDir == null),
+        // и прежний захват на старте процесса оставлял libbox без настройки до конца жизни процесса.
+        val baseDir = filesDir
+        baseDir.mkdirs()
+        val workingDir = getExternalFilesDir(null)
+        val tempDir = cacheDir
+        tempDir.mkdirs()
+        if (workingDir != null) {
+            workingDir.mkdirs()
+            CrashReportManager.install(workingDir, baseDir)
+            OOMReportManager.install(workingDir)
+        }
+        // Своя запись журнала и сборщики отчётов на старте, пока было заперто, не поднялись.
+        runCatching { AppLog.start(this) }
+        runCatching { CrashReportManager.ensureInstalled() }
+        runCatching { OOMReportManager.ensureInstalled() }
+
         // фоновая проверка обновлений: планируем при каждом запуске, иначе она
-        // включалась только когда человек сам лез в настройки
+        // включалась только когда человек сам лез в настройки (читает Settings — Room)
         runCatching { Vendor.scheduleAutoUpdate() }
 
         @Suppress("OPT_IN_USAGE")
@@ -120,17 +184,6 @@ class Application : Application() {
         // процесс: сама она не возвращается. Каждый подъём процесса (фоновая работа,
         // плитка, экран) — повод проверить и поднять, а не вышло — сказать человеку.
         runCatching { io.nekohasekai.sfa.bg.AvtoVozvrat.proveritPosleStartaProcessa(this) }
-
-        if (Vendor.isPerAppProxyAvailable()) {
-            registerReceiver(
-                AppChangeReceiver(),
-                IntentFilter().apply {
-                    addAction(Intent.ACTION_PACKAGE_ADDED)
-                    addAction(Intent.ACTION_PACKAGE_REPLACED)
-                    addDataScheme("package")
-                },
-            )
-        }
     }
 
     private fun initialize(baseDir: File, workingDir: File?, tempDir: File) {

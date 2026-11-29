@@ -284,6 +284,7 @@ object AvtoVozvrat {
     /** Фоновая работа: служба, которую человек включал, на месте? Нет — поднять или позвать. */
     class ProverkaTask(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
+            if (!Razblokirovka.da(applicationContext)) return Result.retry()
             if (zakhodBylo || BoxService.zhiva) return Result.success()
             if (!runCatching { Settings.startedByUser }.getOrDefault(false)) return Result.success()
             KLog.w(TAG, "включённой человеком службы нет, хотя её не останавливали — поднимаю")
@@ -314,6 +315,7 @@ object AvtoVozvrat {
     /** Как [ProverkaTask], но без оглядки на прошлый заход в этом процессе. */
     class ProverkaPosleGibeliTask(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
+            if (!Razblokirovka.da(applicationContext)) return Result.retry()
             if (BoxService.zhiva) return Result.success()
             withContext(NonCancellable) { vernut(Povod.UBITA) }
             return Result.success()

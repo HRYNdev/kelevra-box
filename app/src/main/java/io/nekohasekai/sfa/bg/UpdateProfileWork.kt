@@ -94,6 +94,7 @@ class UpdateProfileWork {
 
     class UpdateTask(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
+            if (!io.nekohasekai.sfa.bg.Razblokirovka.da(applicationContext)) return Result.retry()
             io.nekohasekai.sfa.bg.pult.Pult.zagruzitEsliNado()
             var selectedProfileUpdated = false
             val remoteProfiles =

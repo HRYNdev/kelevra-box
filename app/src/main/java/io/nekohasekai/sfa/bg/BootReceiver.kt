@@ -26,6 +26,13 @@ class BootReceiver : BroadcastReceiver() {
             else -> return
         }
         val obnovilos = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        // BOOT_COMPLETED приходит после разблокировки, но настройки и хранилище не трогаем, пока
+        // она не подтверждена; заодно догоняем отложенный запуск процесса, поднятого плиткой.
+        if (!Razblokirovka.da(context)) {
+            KLog.w("KelevraVozvrat", "${intent.action}: пользователь ещё не разблокирован — настроек не трогаю")
+            return
+        }
+        runCatching { io.nekohasekai.sfa.Application.application.poprobovatPosleRazblokirovki() }
         // Рассылку держим открытой, пока служба не подтвердит запуск. Раньше onReceive
         // возвращался сразу, работа шла в корутине уже без рассылки: процесс считался
         // фоновым и пустым, система вправе была заморозить его посреди дороги, а окно,
