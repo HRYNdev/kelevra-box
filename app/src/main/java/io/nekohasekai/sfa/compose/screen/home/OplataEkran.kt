@@ -59,14 +59,18 @@ import io.nekohasekai.sfa.compose.theme.RobotoMono
 @Composable
 fun oplataSrokTekst(info: OplataInfo, now: Long): String? = when (srokOplaty(info.srokMs, now)) {
     SrokOplaty.Konchilsya -> stringResource(R.string.oplata_zakonchilas)
-    SrokOplaty.Skoro, SrokOplaty.Obychnyj ->
-        if (info.srokMs > 0L) stringResource(R.string.oplata_podpiska_do, srokDdMm(info.srokMs)) else null
+    SrokOplaty.Skoro, SrokOplaty.Obychnyj -> when {
+        info.srokMs <= 0L -> null
+        info.probnyy -> stringResource(R.string.oplata_probnyj_do, srokDdMm(info.srokMs))
+        else -> stringResource(R.string.oplata_podpiska_do, srokDdMm(info.srokMs))
+    }
 }
 
 /** Заголовок карточки «Подписка» у платящего по [vidOplaty]; бессрочно — null (заголовок как был). */
 @Composable
 fun oplataZagolovok(info: OplataInfo, vid: VidOplaty): String? = when (vid.zagolovok) {
     ZagolovokOplaty.OplachenoDo -> stringResource(R.string.oplata_oplacheno_do, srokDdMm(info.srokMs))
+    ZagolovokOplaty.ProbnyjDo -> stringResource(R.string.oplata_probnyj_do, srokDdMm(info.srokMs))
     ZagolovokOplaty.PodpiskaDo -> stringResource(R.string.oplata_podpiska_do, srokDdMm(info.srokMs))
     ZagolovokOplaty.Zakonchilas -> stringResource(R.string.oplata_zakonchilas)
     ZagolovokOplaty.KakBylo -> null
@@ -83,6 +87,7 @@ fun OplataRazdel(info: OplataInfo, now: Long, aktivna: Boolean?, trafik: String?
     val srok = srokOplaty(info.srokMs, now)
     val zagolovok = when {
         srok == SrokOplaty.Konchilsya -> stringResource(R.string.oplata_zakonchilas)
+        info.srokMs > 0L && info.probnyy -> stringResource(R.string.oplata_probnyj_do, srokDdMm(info.srokMs))
         info.srokMs > 0L -> stringResource(R.string.oplata_oplacheno_do, srokDdMm(info.srokMs))
         aktivna == false -> "Приостановлена"
         else -> "Активна"

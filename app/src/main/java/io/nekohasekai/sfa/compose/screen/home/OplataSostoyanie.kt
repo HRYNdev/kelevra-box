@@ -114,7 +114,8 @@ object OplataSostoyanie {
             if (!sila && kogdaMs > 0L && now - kogdaMs < shagOprosaOplaty(_info.value?.zhdet == true)) return
             when (val o = zapros(b, post = false)) {
                 is Otvet.Est -> {
-                    _info.value = prinyat(o.info.takeIf { it.platit })
+                    // Бессрочному (срока нет) платить нечего: как неплатящему — ни «Оплатить», ни шторки.
+                    _info.value = prinyat(o.info.takeIf { it.platit && it.srokMs > 0L })
                     kogdaMs = now
                     OplataNapominaniya.perestavit(_info.value)
                 }
@@ -165,7 +166,7 @@ object OplataSostoyanie {
             when (val o = zapros(b, post = true)) {
                 is Otvet.Est -> {
                     if (b == baza) {
-                        _info.value = prinyat(o.info.takeIf { it.platit })
+                        _info.value = prinyat(o.info.takeIf { it.platit && it.srokMs > 0L })
                         kogdaMs = System.currentTimeMillis()
                         OplataNapominaniya.perestavit(_info.value)
                     }

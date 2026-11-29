@@ -19,6 +19,8 @@ class AppChangeReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         KLog.d(TAG, "onReceive: ${intent.action}")
+        // Настройки лежат в Room в шифрованном хранилище: до разблокировки не трогаем.
+        if (!Razblokirovka.da(context)) return
         if (!Settings.perAppProxyEnabled) {
             KLog.d(TAG, "per app proxy disabled")
             return

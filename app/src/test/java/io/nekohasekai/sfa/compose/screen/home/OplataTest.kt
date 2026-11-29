@@ -29,6 +29,21 @@ class OplataTest {
     }
 
     @Test
+    fun `probnyy — из ответа, поля нет (старый сервер) — false, срок как оплаченный`() {
+        fun r(extra: String) = razobratOplatu(JSONObject("""{"platit": true, "cena": 249, "srok": "2026-12-12T07:00:00Z"$extra}"""))!!
+        assertTrue(r(""", "probnyy": true""").probnyy)
+        assertFalse(r(""", "probnyy": false""").probnyy)
+        assertFalse(r("").probnyy)
+        val now = 1_000_000_000_000L
+        val den = 24L * 60 * 60 * 1000
+        fun v(probnyy: Boolean, srok: Long) = vidOplaty(OplataInfo(platit = true, cena = 249, srokMs = srok, probnyy = probnyy), now)
+        assertEquals(VidOplaty(ZagolovokOplaty.ProbnyjDo, false, null), v(true, now + 10 * den))
+        assertEquals(VidOplaty(ZagolovokOplaty.ProbnyjDo, true, StrokaOplaty.Oplatit), v(true, now + 2 * den))
+        assertEquals(VidOplaty(ZagolovokOplaty.Zakonchilas, true, StrokaOplaty.Oplatit), v(true, now - 1))
+        assertEquals(VidOplaty(ZagolovokOplaty.OplachenoDo, false, null), v(false, now + 10 * den))
+    }
+
+    @Test
     fun `неплатящему — только platit false`() {
         assertEquals(OplataInfo(platit = false), razobratOplatu(JSONObject("""{"platit": false}""")))
     }
