@@ -143,6 +143,7 @@ class UpdatePovtorWork(appContext: Context, params: WorkerParameters) : Coroutin
     }
 
     override suspend fun doWork(): Result {
+        if (!io.nekohasekai.sfa.bg.Razblokirovka.da(applicationContext)) return Result.retry()
         val info = UpdateState.updateInfo.value ?: run {
             UpdateState.loadFromCache()
             UpdateState.updateInfo.value

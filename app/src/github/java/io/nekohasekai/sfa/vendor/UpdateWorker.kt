@@ -72,6 +72,7 @@ class UpdateWorker(private val appContext: Context, params: WorkerParameters) : 
     }
 
     override suspend fun doWork(): Result {
+        if (!io.nekohasekai.sfa.bg.Razblokirovka.da(appContext)) return Result.retry()
         if (!Settings.autoUpdateEnabled) {
             KLog.d(TAG, "Auto update disabled, skipping")
             return Result.success()

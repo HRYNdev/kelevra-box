@@ -140,6 +140,7 @@ object OplataNapominaniya {
     /** Отложенная работа: время пришло — показать напоминание. */
     class NapominanieTask(appContext: Context, params: WorkerParameters) : CoroutineWorker(appContext, params) {
         override suspend fun doWork(): Result {
+            if (!io.nekohasekai.sfa.bg.Razblokirovka.da(applicationContext)) return Result.retry()
             val vid = runCatching { VidNapominaniya.valueOf(inputData.getString(DATA_VID).orEmpty()) }
                 .getOrNull() ?: return Result.success()
             val srok = inputData.getLong(DATA_SROK, 0L)
