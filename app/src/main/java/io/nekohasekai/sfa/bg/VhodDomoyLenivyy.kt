@@ -235,9 +235,28 @@ object VhodDomoyLenivyy {
 
     /** true жив, false мёртв, null — мерить нечем. */
     private fun proba(konfig: String, teg: String): Boolean? {
-        val vhod = AutoModeExits.probeEntries(konfig)[teg]
+        val vhody = AutoModeExits.probeEntries(konfig)
+        // Пробные входы привязаны к ГРУППАМ выходов («Финляндия»), а портал «Дома» — тег узла
+        // в группе («Финляндия · XHTTP»). Без перехода к группе проба «не измерена» всегда,
+        // и мёртвый портал считался живым (стенд 19.12: пересборка 41 с + откат 51 с).
+        val vhod = vhody[teg] ?: gruppaVyhoda(konfig, teg)?.let { vhody[it] }
         val m = HonestProbe.measure(vhod, teg, timeoutMillis = PROBA_MS, enforceMinTimeout = false)
         return if (!m.measured) null else m.live
+    }
+
+    /** Тег группы urltest, в которую входит выход [teg]; нет такой — null. */
+    private fun gruppaVyhoda(konfig: String, teg: String): String? {
+        val root = runCatching { JSONObject(konfig) }.getOrNull() ?: return null
+        val outs = root.optJSONArray("outbounds") ?: return null
+        for (i in 0 until outs.length()) {
+            val o = outs.optJSONObject(i) ?: continue
+            if (o.optString("type") != "urltest") continue
+            val members = o.optJSONArray("outbounds") ?: continue
+            for (j in 0 until members.length()) {
+                if (members.optString(j) == teg) return o.optString("tag").takeIf { it.isNotBlank() }
+            }
+        }
+        return null
     }
 
     /**
