@@ -24,15 +24,19 @@ object VhodDomoyPatch {
     const val TEG_DNS = "dns-dom"
     const val KEEPALIVE = 25
 
+    /** Портал не назван (портала с живой пробой нет) — выбор как раньше, [vyhodMosta]. */
+    const val PORTAL_PO_UMOLCHANIYU = "*"
+
     data class Vhod(val zakrytyy: String, val blok: VhodDomoyBlok)
 
     data class Result(val content: String, val note: String, val patched: Boolean)
 
-    fun apply(content: String, vhod: Vhod): Result = runCatching { patch(content, vhod) }.getOrElse {
+    /** [portal] — выход, на который лениво посаженный «Дом» ([VhodDomoyLenivyy]) пускает мост; «*» — как раньше. */
+    fun apply(content: String, vhod: Vhod, portal: String = PORTAL_PO_UMOLCHANIYU): Result = runCatching { patch(content, vhod, portal) }.getOrElse {
         Result(content, "вход домой: правка не легла (${it.javaClass.simpleName}), конфиг без «Дома»", false)
     }
 
-    private fun patch(content: String, v: Vhod): Result {
+    private fun patch(content: String, v: Vhod, portal: String): Result {
         val b = v.blok
         if (b.otozvan || v.zakrytyy.isBlank()) return Result(content, "вход домой: блока нет", false)
         val root = JSONObject(content)
@@ -41,7 +45,10 @@ object VhodDomoyPatch {
         }
         val route = root.optJSONObject("route") ?: return Result(content, "вход домой: в профиле нет route", false)
         val tun = tegTuna(root)
-        val (detour, most) = vyhodMosta(root, b.portaly)
+        val (detour, most) = (
+            if (portal != PORTAL_PO_UMOLCHANIYU && tegVyhoda(root, portal)) portal to "портал: $portal (живой по пробе)"
+            else vyhodMosta(root, b.portaly)
+            )
             ?: return Result(content, "вход домой: в профиле нет выхода для моста — без «Дома»", false)
 
         val peer = JSONObject()
@@ -102,17 +109,7 @@ object VhodDomoyPatch {
      */
     internal fun vyhodMosta(root: JSONObject, portaly: List<VhodDomoyBlok.Portal>): Pair<String, String>? {
         val vyhody = root.optJSONArray("outbounds") ?: return null
-        val tegi = mutableListOf<String>()
-        for (p in portaly) {
-            for (i in 0 until vyhody.length()) {
-                val o = vyhody.optJSONObject(i) ?: continue
-                val teg = o.optString("tag")
-                val server = o.optString("server").trim().trimEnd('.')
-                if (o.optString("type") != "vless" || teg.isBlank() || teg in tegi) continue
-                if (o.optInt("server_port", -1) != p.port || !server.equals(p.server.trimEnd('.'), ignoreCase = true)) continue
-                tegi += teg
-            }
-        }
+        val tegi = portalTegi(root, portaly)
         return when {
             // Первый вход с порталом, без группы: проба 167 (11.11.2026) — с urltest «Дом · мост» и
             // interrupt_exist_connections рукопожатие с узлом дома прошло, а через ~минуту пакеты моста
@@ -125,6 +122,28 @@ object VhodDomoyPatch {
                 soed to (if (portaly.isEmpty()) "мост через $soed" else "входов с порталом в профиле нет, мост через $soed")
             }
         }
+    }
+
+    /** Теги выходов VLESS профиля ровно на входы с порталом (порядок блока, без повторов). */
+    internal fun portalTegi(root: JSONObject, portaly: List<VhodDomoyBlok.Portal>): List<String> {
+        val vyhody = root.optJSONArray("outbounds") ?: return emptyList()
+        val tegi = mutableListOf<String>()
+        for (p in portaly) {
+            for (i in 0 until vyhody.length()) {
+                val o = vyhody.optJSONObject(i) ?: continue
+                val teg = o.optString("tag")
+                val server = o.optString("server").trim().trimEnd('.')
+                if (o.optString("type") != "vless" || teg.isBlank() || teg in tegi) continue
+                if (o.optInt("server_port", -1) != p.port || !server.equals(p.server.trimEnd('.'), ignoreCase = true)) continue
+                tegi += teg
+            }
+        }
+        return tegi
+    }
+
+    private fun tegVyhoda(root: JSONObject, teg: String): Boolean {
+        val a = root.optJSONArray("outbounds") ?: return false
+        return (0 until a.length()).any { a.optJSONObject(it)?.optString("tag") == teg }
     }
 
     private fun tegTuna(root: JSONObject): String? {

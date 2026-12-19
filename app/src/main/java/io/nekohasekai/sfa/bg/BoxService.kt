@@ -339,6 +339,29 @@ class BoxService(private val service: Service, private val platformInterface: Pl
         override fun perezapustitYadro(reason: String): Boolean? = this@BoxService.perezapustitYadro(reason)
     }
 
+    /** Что ленивый «Дом» умеет сделать с сервисом ([VhodDomoyLenivyy]). */
+    private val domHost = object : VhodDomoyLenivyy.Host {
+        override fun gotovo(): Boolean = !serviceStopping && !tunnelSuspended && status.value == Status.Started && runningConfig != null
+
+        override fun konfig(): String? = runningConfig
+
+        override fun peresobrat(portal: String?): Long? = synchronized(tunnelLock) {
+            if (serviceStopping || tunnelSuspended || status.value != Status.Started) return@synchronized null
+            if (roomRaising || OlcRtcWatchdog.restarting || OlcRtcCore.state is OlcRtcCore.State.Starting || OlcRtcCore.isRunning()) return@synchronized null
+            val t0 = SystemClock.elapsedRealtime()
+            VhodDomoyLenivyy.zayavka(portal)
+            try {
+                restartCore("«Дом» ${if (portal == null) "снят" else "по живому пути: $portal"}")
+                SystemClock.elapsedRealtime() - t0
+            } catch (e: Exception) {
+                KLog.w(TAG, "«Дом»: пересборка ядра не удалась: ${e.message}")
+                -1L
+            } finally {
+                VhodDomoyLenivyy.konecZayavki()
+            }
+        }
+    }
+
     /**
      * Самоподъём ([SamopodyomYadra]): сеть есть, канал мёртв — перезапустить ядро sing-box.
      *
@@ -402,6 +425,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
             }
 
             DefaultNetworkMonitor.start()
+            VhodDomoyLenivyy.host = domHost
             // Автомат слушает ту же смену сети, что и sing-box. Отдельного колбэка не
             // заводим: он стоит денег, а этот уже зарегистрирован.
             DefaultNetworkListener.start(AutoMode) { AutoMode.onNetworkChanged(it) }
@@ -560,6 +584,7 @@ class BoxService(private val service: Service, private val platformInterface: Pl
                 // Конфиг объявляем работающим только после удачного старта: при неудаче ядро
                 // его не исполняет, и автомат не должен читать из него входы проб.
                 runningConfig = config
+                VhodDomoyLenivyy.yadroSobrano(reason)
                 // Автомату — ровно здесь, в единственной двери всех пересборок. Входы пробы
                 // ([ProbeInboundPatch]) при каждой сборке получают новые свободные порты; кто
                 // пересобрал ядро и не сказал автомату, оставлял ему порты прошлой жизни ядра.
@@ -912,10 +937,19 @@ class BoxService(private val service: Service, private val platformInterface: Pl
 
         // Вход домой ([VhodDomoyPatch]): эндпоинт «Дом» и правила сетей дома — первыми. Ядро есть только вне
         // дома, так что дома «Дома» нет само собой. Пульт `dom.vhod` выключен — ничего не вписывается.
-        VhodDomoy.dlyaKonfiga()?.let { vhod ->
-            val dom = VhodDomoyPatch.apply(result, vhod)
-            KLog.i(TAG, dom.note)
-            result = dom.content
+        // Ленивый «Дом» ([VhodDomoyLenivyy]): любая сборка ядра идёт без «Дома» (иначе мёртвый портал при смене
+        // сети держал старт и tun ~150 с), «Дом» кладёт только пересборка, которую заказал сам объект — после
+        // `started` и на портал, доказанно живой по пробе.
+        val domPortal = VhodDomoyLenivyy.portalDlyaSborki()
+        if (domPortal == null) {
+            if (VhodDomoy.dlyaKonfiga() != null) KLog.i(TAG, "вход домой: ядро собрано без «Дома», его добавит ленивый заход после старта")
+        } else {
+            VhodDomoy.dlyaKonfiga()?.let { vhod ->
+                val dom = VhodDomoyPatch.apply(result, vhod, domPortal)
+                KLog.i(TAG, dom.note)
+                if (dom.patched) VhodDomoyLenivyy.otmetitSobrannyy(domPortal)
+                result = dom.content
+            }
         }
 
         // runningConfig ставит startCore — после удачного старта, не здесь.
