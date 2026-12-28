@@ -4956,6 +4956,33 @@ object AutoMode {
         }
     }
 
+    /** Когда последний раз будили канал включением экрана (elapsedRealtime). */
+    private val ekranProbaMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * Экран включили — один короткий запрос через текущий выход.
+     *
+     * Ответ не нужен и никуда не пишется. Смысл в самом потоке к узлу: ядро на нём проверяет
+     * все соединения, молчащие больше 10 с, и рвёт умершие за сон (core-xhttp, правка 11).
+     * Без этого Телеграм, открытый после сна, ждал ответа в мёртвом соединении — «висит на
+     * соединении, смахнул — открылся» (Вова 23.12.2026). Не чаще раза в 10 с: ядро чаще и
+     * не проверяет.
+     */
+    internal fun ekranVklyuchen() {
+        val now = SystemClock.elapsedRealtime()
+        val prezhde = ekranProbaMs.get()
+        if (prezhde != 0L && now - prezhde < 10_000L) return
+        if (!ekranProbaMs.compareAndSet(prezhde, now)) return
+        kotlin.concurrent.thread(name = "ekran-proba", isDaemon = true) {
+            runCatching {
+                val host = this.host ?: return@runCatching
+                if (!host.tunnelLive() || physicalNetwork() == null) return@runCatching
+                val entry = selected?.let { layout.entryFor(it) } ?: layout.main?.let { layout.entryFor(it) } ?: return@runCatching
+                ProxyProbe.through(entry, PROBE_HOST, PROBE_PORT, Pult.int("avtomat.transport_probe_timeout_millis", TRANSPORT_PROBE_TIMEOUT_MILLIS))
+            }.onFailure { KLog.w(TAG, "проба по включению экрана: ${it.message}") }
+        }
+    }
+
     /**
      * Идёт ли через комнату трафик. Своей пробы не заводим: её владелец один —
      * [OlcRtcWatchdog]. Тумблер тут не спрашиваем: живое ядро живо независимо от него,

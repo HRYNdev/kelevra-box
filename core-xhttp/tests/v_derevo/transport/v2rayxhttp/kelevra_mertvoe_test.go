@@ -390,7 +390,8 @@ func TestKelevraDeadConnStreamsFailFast(t *testing.T) {
 		t.Fatalf("оба потока должны были идти по одному соединению, соединений %d", n)
 	}
 	line := lg.find("dead")
-	if line == "" || !strings.Contains(line, "stream without response") || !strings.Contains(line, "streams") {
+	// сроки равны: первой успевает проверка потока или проверка его записи (правка 11)
+	if !(strings.Contains(line, "stream without response") || strings.Contains(line, "no answer to write")) || !strings.Contains(line, "streams") {
 		t.Fatalf("нет строки журнала о мёртвом соединении; журнал: %q", lg.all())
 	}
 	t.Logf("журнал: %s", line)
@@ -1000,5 +1001,41 @@ func TestKelevraSiblingsProbedAfterDeath(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("поток %d висит после смерти соседа; журнал %q", i+1, lg.all())
 		}
+	}
+}
+
+// Телефон проснулся: новый поток ДРУГОГО клиента (другой пул, как у соседнего
+// приложения) к тому же узлу — и мёртвое соединение первого рвётся за срок PING, хотя
+// само приложение ещё ничего не писало.
+func TestKelevraOtherPoolStreamProbesSilentConn(t *testing.T) {
+	setKelevraProbeTimings(t, time.Second, 500*time.Millisecond, time.Second, 500*time.Millisecond)
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 0)
+	lg := newKelevraCapLogger()
+	staryy := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	sosed := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, newKelevraCapLogger())
+	base := "http://" + px.addr()
+	rc := openGet(t, staryy, base+"/quiet")
+	if !headersIn(t, rc, 3*time.Second) {
+		t.Fatal("поток без заголовков")
+	}
+	// живая линия: сосед ходит в сеть — молчащее соединение отвечает на PING и живёт
+	time.Sleep(700 * time.Millisecond)
+	headersIn(t, openGet(t, sosed, base+"/quiet"), 3*time.Second)
+	time.Sleep(1500 * time.Millisecond)
+	if line := lg.find("dead"); line != "" || px.pings() == 0 {
+		t.Fatalf("на живой линии: PING %d, журнал %q", px.pings(), line)
+	}
+	px.freeze()
+	start := time.Now()
+	r := readAsync(rc, start)
+	time.Sleep(600 * time.Millisecond)
+	sosed2 := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, newKelevraCapLogger())
+	headersIn(t, openGet(t, sosed2, base+"/quiet"), 3*time.Second)
+	select {
+	case got := <-r:
+		t.Logf("старое соединение порвано через %v", got.took.Round(10*time.Millisecond))
+	case <-time.After(4 * time.Second):
+		t.Fatalf("старое соединение висит; журнал %q", lg.all())
 	}
 }

@@ -40,8 +40,14 @@ package xhttp
 //     прежнее соединение и ждал ошибку до ReadIdleTimeout + PingTimeout = 35 с (замер на
 //     стенде: 27 с), хотя новое соединение рядом открывалось сразу. Служебные кадры
 //     клиента (PING, WINDOW_UPDATE, SETTINGS) проверку не заводят, один PING — на всю
-//     пачку записей без ответа. Нашли одно мёртвое — остальные молчащие соединения пула
-//     проверяются тут же: линия у них общая.
+//     пачку записей без ответа.
+//  6. (правка 11) Линия до узла у всех соединений общая, а пулов много (у каждого клиента
+//     xmux свой). Поэтому любой новый поток к узлу проверяет ВСЕ соединения к нему,
+//     молчащие ≥ kelevraProbePrefaceIdle, а найденное мёртвым — все молчащие ≥ срока
+//     ответа. Телефон проснулся, хоть одно приложение вышло в сеть — старые соединения
+//     остальных проверены за kelevraProbePingTimeout, не дожидаясь их собственной записи.
+//     PING шлётся, только когда радио и так разбужено потоком, и не чаще раза в 10 с на
+//     соединение: ack сбрасывает тишину.
 //
 // Без правки: мёртвое соединение — до ReadIdleTimeout + PingTimeout (45 + 10 с) после
 // последнего кадра. С правкой: поток на мёртвом соединении получает ошибку через
@@ -219,6 +225,13 @@ func (p *kelevraH2Pool) dialConn(call *kelevraH2Dial, ctx context.Context) {
 			c = nil
 		} else {
 			c.cc = cc
+			if a := raw.RemoteAddr(); a != nil {
+				c.addr = a.String()
+			}
+			kelevraLineAdd(c)
+			if c.closed.Load() { // умерло раньше, чем записали
+				kelevraLineRemove(c)
+			}
 		}
 	}
 	p.access.Lock()
@@ -269,6 +282,7 @@ type kelevraH2Conn struct {
 	pool *kelevraH2Pool
 	cc   *http2.ClientConn // задан до того, как соединение попало в пул
 	tm   kelevraProbeTimings
+	addr string // адрес узла: по нему соединения разных пулов — одна линия
 
 	readMono  atomic.Int64 // kelevraMono() последнего байта от узла
 	readWall  atomic.Int64 // то же стенными часами: сон телефона монотонные не считают
@@ -346,6 +360,7 @@ func (c *kelevraH2Conn) checkWrite() {
 
 func (c *kelevraH2Conn) Close() error {
 	c.closed.Store(true)
+	kelevraLineRemove(c)
 	return c.Conn.Close()
 }
 
@@ -475,7 +490,7 @@ wait:
 	case kelevraKindWrite:
 		why = "no answer to write " + (sent - streamStart).Round(100*time.Millisecond).String()
 	case kelevraKindSibling:
-		why = "another connection just died"
+		why = "silent while another connection was used"
 	default:
 		why = "stream without response " + (sent - streamStart).Round(100*time.Millisecond).String()
 	}
@@ -485,21 +500,47 @@ wait:
 		", streams ", streams, "; closing")
 	c.cc.Close() // все потоки соединения сразу получают ошибку
 	if kind != kelevraKindSibling {
-		c.pool.probeSilent(c)
+		c.probeSilentPeers(c.tm.noResponse)
 	}
 	return false
 }
 
-// probeSilent — одно соединение умерло: молчащие соседи проверяются сразу, не дожидаясь
-// своей записи или health check (линия до узла у них общая).
-func (p *kelevraH2Pool) probeSilent(died *kelevraH2Conn) {
-	p.access.Lock()
-	conns := append([]*kelevraH2Conn(nil), p.conns...)
-	p.access.Unlock()
-	for _, c := range conns {
-		if c != died && c.silence() >= c.tm.noResponse {
-			go c.probe(kelevraKindSibling, c.tm, kelevraMono(), 0)
+// kelevraLines — живые соединения всех пулов процесса (правка 11, п. 6).
+var kelevraLines struct {
+	access sync.Mutex
+	conns  map[*kelevraH2Conn]struct{}
+}
+
+func kelevraLineAdd(c *kelevraH2Conn) {
+	kelevraLines.access.Lock()
+	if kelevraLines.conns == nil {
+		kelevraLines.conns = make(map[*kelevraH2Conn]struct{})
+	}
+	kelevraLines.conns[c] = struct{}{}
+	kelevraLines.access.Unlock()
+}
+
+func kelevraLineRemove(c *kelevraH2Conn) {
+	kelevraLines.access.Lock()
+	delete(kelevraLines.conns, c)
+	kelevraLines.access.Unlock()
+}
+
+// probeSilentPeers — проверить соединения к тому же узлу, молчащие не меньше silent.
+func (c *kelevraH2Conn) probeSilentPeers(silent time.Duration) {
+	if c.addr == "" {
+		return
+	}
+	var peers []*kelevraH2Conn
+	kelevraLines.access.Lock()
+	for o := range kelevraLines.conns {
+		if o != c && o.addr == c.addr && o.idle() >= silent {
+			peers = append(peers, o)
 		}
+	}
+	kelevraLines.access.Unlock()
+	for _, o := range peers {
+		go o.probe(kelevraKindSibling, o.tm, kelevraMono(), 0)
 	}
 }
 
@@ -530,6 +571,7 @@ func kelevraWatchStream(conn net.Conn, waitResponse bool) *kelevraStreamWatch {
 	if idle := c.idle(); idle >= kelevraProbePrefaceIdle {
 		go c.probe(kelevraKindPreface, w.tm, w.start, idle)
 	}
+	c.probeSilentPeers(kelevraProbePrefaceIdle)
 	if waitResponse {
 		go w.loop()
 	}
