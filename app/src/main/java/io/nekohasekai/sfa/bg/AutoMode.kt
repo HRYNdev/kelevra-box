@@ -47,7 +47,7 @@ import kotlin.random.Random
  * комната, её надо попробовать поднять. Подъём поэтому **пробный** — см. [trialRaiseRoom].
  *
  *  1. [Situation.Home] — обход уже делает роутер. Признаков **два**, и нужны оба:
- *     - домашний DNS отдаёт для проксируемых доменов подменные адреса из 198.18.0.0/15
+ *     - домашний DNS отдаёт для проксируемых доменов подменные адреса из 198.18.0.0/16
  *       (`youtube.com → 198.18.3.9`), а для российских — настоящие
  *       (`gosuslugi.ru → 213.59.254.7`). Спрашиваем СИСТЕМНЫМ резолвером физической сети,
  *       не через свой туннель, и **мимо кеша** ([HomeProbe]): кеш помнит ответы прошлой
@@ -417,9 +417,20 @@ object AutoMode {
         val untried: Boolean get() = this == NoTunnel || this == Unavailable
     }
 
-    // 198.18.0.0 .. 198.19.255.255 — диапазон подменных адресов из конфига роутера.
+    // 198.18.0.0 .. 198.18.255.255 — половина подменных адресов домашнего шлюза. Вторая
+    // половина (198.19.128.0/17) — у телефонов: Kelevra на раздающем телефоне отвечает ею
+    // подключённым к раздаче, и с прежней границей 198.19.255.255 чужая раздача сходила
+    // за дом — автомат гасил VPN вдали от дома (замечено 12.2026).
     private const val FAKE_IP_FIRST = 0xC612_0000L
-    private const val FAKE_IP_LAST = 0xC613_FFFFL
+    private const val FAKE_IP_LAST = 0xC612_FFFFL
+
+    /** Подменный ли это адрес домашнего шлюза. Подмена телефона с раздачей — не дом. */
+    internal fun adresDomashnegoShlyuza(bytes: ByteArray): Boolean {
+        if (bytes.size != 4) return false
+        var value = 0L
+        for (b in bytes) value = (value shl 8) or (b.toLong() and 0xFF)
+        return value in FAKE_IP_FIRST..FAKE_IP_LAST
+    }
 
     /**
      * Домены, которые роутер точно заворачивает. Требуем совпадения минимум по
@@ -4016,13 +4027,7 @@ object AutoMode {
         when (val answer = HomeProbe.ask(network, host, Pult.long("dom.dns_budget_millis", DNS_BUDGET_MILLIS))) {
             is HomeProbe.Answer.Silent -> HostAnswer.Silent
             is HomeProbe.Answer.Addresses -> {
-                val fake = answer.addresses.any { address ->
-                    val bytes = address.address
-                    if (bytes.size != 4) return@any false
-                    var value = 0L
-                    for (b in bytes) value = (value shl 8) or (b.toLong() and 0xFF)
-                    value in FAKE_IP_FIRST..FAKE_IP_LAST
-                }
+                val fake = answer.addresses.any { adresDomashnegoShlyuza(it.address) }
                 if (fake) HostAnswer.Fake else HostAnswer.Real
             }
         }
