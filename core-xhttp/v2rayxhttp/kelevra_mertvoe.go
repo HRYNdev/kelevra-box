@@ -84,6 +84,12 @@ var (
 	// Соединение молчало столько, а на него сел новый поток — PING сразу.
 	// Значение Chrome (connection_at_risk_of_loss, 10 с).
 	kelevraProbePrefaceIdle = 10 * time.Second
+	// Соединение молчало столько (телефон спал: на бодрствующем health check не даёт
+	// молчать дольше ReadIdleTimeout) — новому потоку его сразу не отдаём, а ждём ответа
+	// на PING не дольше kelevraStaleGrace; не ответило — открываем свежее, старое
+	// доживает под проверкой. Без этого первый запрос после сна ждал полный срок PING, 4 с.
+	kelevraStaleIdle  = 20 * time.Second
+	kelevraStaleGrace = 600 * time.Millisecond
 	// Ответ на PING ждём столько. На живом простаивающем соединении ack — 1 RTT
 	// плюс пробуждение радио; на загруженном может быть дольше, но там идут байты
 	// (п. 4 выше), так что этот срок сам по себе живое соединение не закрывает.
@@ -146,15 +152,26 @@ type kelevraH2Dial struct {
 }
 
 func (p *kelevraH2Pool) GetClientConn(req *http.Request, addr string) (*http2.ClientConn, error) {
+	graced := false
 	for attempt := 0; ; attempt++ {
 		p.access.Lock()
 		if p.closed {
 			p.access.Unlock()
 			return nil, errKelevraPoolClosed
 		}
-		if cc := p.pickLocked(); cc != nil {
+		cc, stale := p.pickLocked()
+		if cc != nil {
 			p.access.Unlock()
 			return cc, nil
+		}
+		if stale != nil && !graced {
+			graced = true
+			attempt--
+			p.access.Unlock()
+			if err := stale.awaitAlive(req.Context()); err != nil {
+				return nil, err
+			}
+			continue // ответило — его и возьмём, нет — свежее
 		}
 		if attempt >= 3 {
 			p.access.Unlock()
@@ -177,7 +194,7 @@ func (p *kelevraH2Pool) GetClientConn(req *http.Request, addr string) (*http2.Cl
 			// дозвон не удался — но пока ждали, с прежнего соединения могли снять
 			// подозрение (проверка нашла его живым): пересматриваем пул до ошибки
 			p.access.Lock()
-			cc := p.pickLocked()
+			cc, _ := p.pickLocked()
 			p.access.Unlock()
 			if cc != nil {
 				return cc, nil
@@ -192,25 +209,54 @@ func (p *kelevraH2Pool) GetClientConn(req *http.Request, addr string) (*http2.Cl
 }
 
 // pickLocked — первое годное соединение (с резервом под поток); закрытые выкидывает.
+// stale — годное, но молчащее с kelevraStaleIdle: отдавать только после ответа.
 // Под p.access.
-func (p *kelevraH2Pool) pickLocked() *http2.ClientConn {
+func (p *kelevraH2Pool) pickLocked() (found *http2.ClientConn, stale *kelevraH2Conn) {
 	if p.closed {
-		return nil
+		return nil, nil
 	}
 	live := p.conns[:0]
-	var found *http2.ClientConn
 	for _, c := range p.conns {
 		if c.closed.Load() {
 			continue // закрыто (idle, ошибка, мы) — из пула вон
 		}
 		live = append(live, c)
-		if found == nil && !c.suspect.Load() && !c.dead.Load() && c.cc.ReserveNewRequest() {
+		if found != nil || c.suspect.Load() || c.dead.Load() {
+			continue
+		}
+		if c.idle() >= kelevraStaleIdle {
+			if stale == nil {
+				stale = c
+			}
+			continue
+		}
+		if c.cc.ReserveNewRequest() {
 			found = c.cc
 		}
 	}
 	clear(p.conns[len(live):])
 	p.conns = live
-	return found
+	return found, stale
+}
+
+// awaitAlive — проверить давно молчащее соединение и недолго подождать ответа.
+// Ошибка — только отмена запроса; ответило ли, видно по idle().
+func (c *kelevraH2Conn) awaitAlive(ctx context.Context) error {
+	start := kelevraMono()
+	go c.probe(kelevraKindPreface, c.tm, start, c.idle())
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for kelevraMono()-start < kelevraStaleGrace {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+		if time.Duration(c.readMono.Load()) >= start || c.closed.Load() {
+			return nil
+		}
+	}
+	return nil
 }
 
 func (p *kelevraH2Pool) dialConn(call *kelevraH2Dial, ctx context.Context) {
