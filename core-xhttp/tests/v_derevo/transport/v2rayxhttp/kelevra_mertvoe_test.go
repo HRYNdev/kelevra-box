@@ -390,7 +390,8 @@ func TestKelevraDeadConnStreamsFailFast(t *testing.T) {
 		t.Fatalf("оба потока должны были идти по одному соединению, соединений %d", n)
 	}
 	line := lg.find("dead")
-	if line == "" || !strings.Contains(line, "stream without response") || !strings.Contains(line, "streams") {
+	// сроки равны: первой успевает проверка потока или проверка его записи (правка 11)
+	if !(strings.Contains(line, "stream without response") || strings.Contains(line, "no answer to write")) || !strings.Contains(line, "streams") {
 		t.Fatalf("нет строки журнала о мёртвом соединении; журнал: %q", lg.all())
 	}
 	t.Logf("журнал: %s", line)
@@ -679,8 +680,8 @@ func TestKelevraFreshConnSurvivesDeadClose(t *testing.T) {
 }
 
 // После сна телефона: стенные часы последнего байта на минуту назад, монотонные —
-// свежие. Новый поток на мёртвом соединении получает ошибку за ≈ срок PING (4 с),
-// а не через круг проверки по зависшему потоку. Боевые сроки.
+// свежие. Линия умерла: новый поток не ждёт её проверки (4 с), а открывается на свежем
+// соединении; старый поток получает ошибку за ≈ срок PING. Боевые сроки.
 func TestKelevraAfterSleepProbedAtOnce(t *testing.T) {
 	srv := newH2CTestServer(t, kelevraTestHandler)
 	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 0)
@@ -696,21 +697,60 @@ func TestKelevraAfterSleepProbedAtOnce(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	conn.readWall.Store(time.Now().Add(-60 * time.Second).UnixNano()) // «сон 60 с»
 	start := time.Now()
+	old := readAsync(rc1, start)
 	rc2 := openGet(t, c, base+"/quiet")
+	if !headersIn(t, rc2, kelevraStaleGrace+time.Second) {
+		t.Fatalf("новый поток после сна не открылся за %v; журнал %q", time.Since(start).Round(100*time.Millisecond), lg.all())
+	}
+	t.Logf("после «сна» новый поток открылся через %v", time.Since(start).Round(10*time.Millisecond))
 	select {
-	case r := <-readAsync(rc2, start):
-		if r.err == nil {
-			t.Fatal("ожидали ошибку")
-		}
+	case r := <-old:
 		if lim := kelevraProbePingTimeout + time.Second; r.took > lim {
-			t.Fatalf("после сна ошибка через %v, ждали ≤ %v", r.took.Round(100*time.Millisecond), lim)
+			t.Fatalf("старый поток порван через %v, ждали ≤ %v", r.took.Round(100*time.Millisecond), lim)
 		}
-		t.Logf("после «сна» ошибка через %v", r.took.Round(100*time.Millisecond))
+		t.Logf("старый поток порван через %v", r.took.Round(100*time.Millisecond))
 	case <-time.After(20 * time.Second):
-		t.Fatal("поток висит")
+		t.Fatal("старый поток висит")
 	}
 	if line := lg.find("dead"); !strings.Contains(line, "idle") {
 		t.Fatalf("ждали строку preface-проверки; журнал %q", lg.all())
+	}
+	if c.IsClosed() {
+		t.Fatal("клиент закрыт целиком из-за одного мёртвого соединения")
+	}
+}
+
+// После сна линия жива: берём прежнее соединение (одно на всех), лишних не открываем.
+func TestKelevraAfterSleepLiveConnReused(t *testing.T) {
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 150*time.Millisecond)
+	lg := newKelevraCapLogger()
+	c := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	base := "http://" + px.addr()
+	if !headersIn(t, openGet(t, c, base+"/quiet"), 3*time.Second) {
+		t.Fatal("первый поток без заголовков")
+	}
+	time.Sleep(400 * time.Millisecond)
+	kelevraTestFirstConn(t, c).readWall.Store(time.Now().Add(-60 * time.Second).UnixNano())
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !headersIn(t, openGet(t, c, base+"/quiet"), 3*time.Second) {
+				t.Error("поток после сна без заголовков")
+			}
+		}()
+	}
+	wg.Wait()
+	if n := px.accepted.Load(); n != 1 {
+		t.Fatalf("соединений %d, ждали 1", n)
+	}
+	if n := px.pings(); n > 2 {
+		t.Fatalf("PING %d на одно пробуждение", n)
+	}
+	if line := lg.find("dead"); line != "" {
+		t.Fatalf("живое похоронено: %q", line)
 	}
 }
 
@@ -888,5 +928,153 @@ func TestKelevraPostPacketDeadConnKeepsClient(t *testing.T) {
 	}
 	if c.IsClosed() {
 		t.Fatal("клиент закрыт целиком из-за ошибки POST на мёртвом соединении")
+	}
+}
+
+// ---------- правка 11: запись в старый поток ----------
+
+// Телеграм: долгое соединение молчит, линия тихо умерла, приложение пишет в него.
+// Новых потоков нет — раньше ошибка приходила через ReadIdleTimeout + PingTimeout = 35 с.
+func TestKelevraWriteOnDeadConnFailsFast(t *testing.T) {
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 0)
+	lg := newKelevraCapLogger()
+	c := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	base := "http://" + px.addr()
+
+	down := openGet(t, c, base+"/quiet")
+	if !headersIn(t, down, 3*time.Second) {
+		t.Fatal("поток без заголовков на живой линии")
+	}
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	if _, _, _, err := c.OpenStream(context.Background(), base+"/quiet", "", pr, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.Write([]byte("привет")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	px.freeze()
+	start := time.Now()
+	r := readAsync(down, start)
+	if _, err := pw.Write([]byte("запрос после сна")); err != nil {
+		t.Fatal(err)
+	}
+	limit := kelevraProbeNoResponse + kelevraProbePingTimeout + 1500*time.Millisecond
+	select {
+	case got := <-r:
+		if got.err == nil || got.took > limit {
+			t.Fatalf("ошибка %v через %v, ждали ≤ %v", got.err, got.took, limit)
+		}
+		t.Logf("старый поток: ошибка через %v", got.took.Round(10*time.Millisecond))
+	case <-time.After(20 * time.Second):
+		t.Fatal("старый поток висит дольше 20 с")
+	}
+	if line := lg.find("dead"); !strings.Contains(line, "no answer to write") {
+		t.Fatalf("журнал: %q", lg.all())
+	}
+}
+
+// Живая линия, сервер на запись не отвечает (отправка без ответа — обычное дело):
+// соединение не закрывается, PING — не больше одного на срок ответа.
+func TestKelevraWriteOnQuietLiveConnKept(t *testing.T) {
+	setKelevraProbeTimings(t, 300*time.Millisecond, time.Hour, time.Second, 500*time.Millisecond)
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 50*time.Millisecond)
+	lg := newKelevraCapLogger()
+	c := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	if _, _, _, err := c.OpenStream(context.Background(), "http://"+px.addr()+"/quiet", "", pr, true); err != nil {
+		t.Fatal(err)
+	}
+	const pisali = 3 * time.Second
+	for start := time.Now(); time.Since(start) < pisali; time.Sleep(50 * time.Millisecond) {
+		if _, err := pw.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second)
+	if line := lg.find("dead"); line != "" || c.IsClosed() {
+		t.Fatalf("живое соединение закрыто: %s", line)
+	}
+	if p, maxP := px.pings(), int((pisali+time.Second)/kelevraProbeNoResponse); p > maxP {
+		t.Fatalf("PING %d, ждали ≤ %d", p, maxP)
+	} else {
+		t.Logf("PING за %v записи: %d", pisali, p)
+	}
+}
+
+// Одно соединение признано мёртвым — молчащие соседи пула проверяются сразу.
+func TestKelevraSiblingsProbedAfterDeath(t *testing.T) {
+	setKelevraProbeTimings(t, 400*time.Millisecond, time.Hour, time.Second, 500*time.Millisecond)
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 0)
+	lg := newKelevraCapLogger()
+	c := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	base := "http://" + px.addr()
+	rc1 := openGet(t, c, base+"/quiet")
+	if !headersIn(t, rc1, 3*time.Second) {
+		t.Fatal("первый поток без заголовков")
+	}
+	first := kelevraTestFirstConn(t, c)
+	first.suspect.Store(true) // второй поток — на новое соединение
+	rc2 := openGet(t, c, base+"/quiet")
+	if !headersIn(t, rc2, 3*time.Second) {
+		t.Fatal("второй поток без заголовков")
+	}
+	first.suspect.Store(false)
+	if n := px.accepted.Load(); n != 2 {
+		t.Fatalf("соединений %d, ждали 2", n)
+	}
+	time.Sleep(500 * time.Millisecond)
+	px.freeze()
+	start := time.Now()
+	r1, r2 := readAsync(rc1, start), readAsync(rc2, start)
+	rc3 := openGet(t, c, base+"/quiet") // садится на первое
+	defer rc3.Close()
+	for i, ch := range []<-chan kelevraReadResult{r1, r2} {
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("поток %d висит после смерти соседа; журнал %q", i+1, lg.all())
+		}
+	}
+}
+
+// Телефон проснулся: новый поток ДРУГОГО клиента (другой пул, как у соседнего
+// приложения) к тому же узлу — и мёртвое соединение первого рвётся за срок PING, хотя
+// само приложение ещё ничего не писало.
+func TestKelevraOtherPoolStreamProbesSilentConn(t *testing.T) {
+	setKelevraProbeTimings(t, time.Second, 500*time.Millisecond, time.Second, 500*time.Millisecond)
+	srv := newH2CTestServer(t, kelevraTestHandler)
+	px := newKelevraTestProxy(t, srv.Listener.Addr().String(), 0)
+	lg := newKelevraCapLogger()
+	staryy := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, lg)
+	sosed := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, newKelevraCapLogger())
+	base := "http://" + px.addr()
+	rc := openGet(t, staryy, base+"/quiet")
+	if !headersIn(t, rc, 3*time.Second) {
+		t.Fatal("поток без заголовков")
+	}
+	// живая линия: сосед ходит в сеть — молчащее соединение отвечает на PING и живёт
+	time.Sleep(700 * time.Millisecond)
+	headersIn(t, openGet(t, sosed, base+"/quiet"), 3*time.Second)
+	time.Sleep(1500 * time.Millisecond)
+	if line := lg.find("dead"); line != "" || px.pings() == 0 {
+		t.Fatalf("на живой линии: PING %d, журнал %q", px.pings(), line)
+	}
+	px.freeze()
+	start := time.Now()
+	r := readAsync(rc, start)
+	time.Sleep(600 * time.Millisecond)
+	sosed2 := newH2CDialerClientTo(t, px.addr(), kelevraH2ReadIdleTimeout, newKelevraCapLogger())
+	headersIn(t, openGet(t, sosed2, base+"/quiet"), 3*time.Second)
+	select {
+	case got := <-r:
+		t.Logf("старое соединение порвано через %v", got.took.Round(10*time.Millisecond))
+	case <-time.After(4 * time.Second):
+		t.Fatalf("старое соединение висит; журнал %q", lg.all())
 	}
 }

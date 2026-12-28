@@ -343,6 +343,7 @@ class ServiceNotification(private val status: MutableLiveData<Status>, private v
             // подключаться некуда, а текст в шторке и так ведёт подписка на обстановку.
             Intent.ACTION_SCREEN_ON -> {
                 if (attached) commandClient.connect()
+                AutoMode.ekranVklyuchen()
             }
 
             Intent.ACTION_SCREEN_OFF -> {

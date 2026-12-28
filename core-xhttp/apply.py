@@ -577,8 +577,14 @@ def main():
     #    телефона); живость доказана меньше срока ответа назад — PING не шлём (ждущие
     #    потоки медленного сервера иначе слали бы каждый свой); дозвон под подозрением
     #    не удался — пул пересматривается до ошибки.
+    # Правка 11 (28.12.2026, «Телеграм висит на соединении, смахнул — открылся»): то же
+    # для СТАРОГО потока, в который приложение пишет: нет ни байта в ответ 3 с — PING.
+    # До неё старый поток ждал ошибку до 35 с (стенд: 27 с), новый открывался сразу.
+    # И любой новый поток к узлу проверяет все молчащие ≥ 10 с соединения к нему (всех пулов).
     # Итог: поток на мёртвом соединении получает ошибку через ≈ 7 с (после простоя
-    # соединения ≥ 10 с — через ≈ 4 с), долгие потоки без новых — через ≈ 35 с.
+    # соединения ≥ 10 с — через ≈ 4 с), старый поток с записью — ≈ 7 с, без записи — ≈ 35 с.
+    # После сна (соединение молчит ≥ 20 с) новый поток не ждёт и этих 4 с: PING, до 0,6 с
+    # на ответ, иначе сразу свежее соединение (стенд, Android заморожен: было 4,6–4,8 с).
     # «Дом» (ClientBind через XHTTP) и сторож правки 8 не меняются: для них это та же
     # ошибка чтения, по которой ClientBind передиаливает.
     #
@@ -588,6 +594,99 @@ def main():
     if not os.path.exists(os.path.join(core, "transport", "v2rayxhttp", "kelevra_mertvoe.go")):
         fail("нет transport/v2rayxhttp/kelevra_mertvoe.go — шаг 1 не скопировал правку 9")
     print("мёртвое h2-соединение к узлу распознаётся за секунды: правка наложена")
+
+    # --------------------------------------------------------------------------------
+    # 10. Взаимный замок «Дома» с паузой сети: приложение не отвечает, VPN мёртв.
+    #
+    # Поймано на телефоне 25–27.12.2026: 9 снимков ANR из 9 — один и тот же стек:
+    # onLost → DefaultNetworkMonitor → updateDefaultInterface (ядро), и обратно не
+    # возвращается. Механизм по коду v1.14.1:
+    #  - сеть пропала → pause.NetworkPause() берёт свой замок и СИНХРОННО зовёт
+    #    Endpoint.onPauseUpdated → device.Down() → BindClose ждёт device.net.Lock;
+    #  - отправитель WireGuard в это время в ClientBind.Send: connect() не удался (сети
+    #    нет) → pauseManager.WaitActive(), то есть «жду, пока сеть вернётся», — держа
+    #    device.net.RLock;
+    #  - вернуть сеть может только NetworkWake(), а он ждёт замок NetworkPause.
+    # Круг замкнут навсегда; снимает его только убийство процесса.
+    #
+    # Лечение — перенос двух исправлений апстрима (вышли после v1.14.1):
+    #  cc022098 «Fix WireGuard pause and sleep handling» (22.10.2026) и из 6df12745
+    #  «Fix WireGuard detour bind stalling until device wake» (25.11.2026) — убрано
+    #  ожидание сети внутри ClientBind; Down/Up уходят в свою горутину и смотрят
+    #  на состояние паузы в момент исполнения, а не на порядок событий.
+    # При переходе ядра на v1.14.7+ эту правку снять: якорь пропадёт, и apply.py скажет.
+    #
+    # Тест: tests/v_derevo/transport/wireguard/kelevra_zamok_seti_test.go
+    #   go test -count=1 -tags with_gvisor -run Kelevra ./transport/wireguard/
+    # --------------------------------------------------------------------------------
+    patch(
+        os.path.join(core, "transport", "wireguard", "client_bind.go"),
+        [
+            (
+                "\t\terr = nil\n"
+                "\t\tc.pauseManager.WaitActive()\n"
+                "\t\ttime.Sleep(time.Second)\n"
+                "\t\treturn\n",
+                "\t\terr = nil\n"
+                "\t\t// Kelevra (правка 10): сеть здесь не ждём — остановка туннеля ждёт нас\n"
+                "\t\tselect {\n"
+                "\t\tcase <-c.done:\n"
+                "\t\tcase <-time.After(time.Second):\n"
+                "\t\t}\n"
+                "\t\treturn\n",
+            ),
+            (
+                "\tif err != nil {\n"
+                "\t\tc.pauseManager.WaitActive()\n"
+                "\t\ttime.Sleep(time.Second)\n"
+                "\t\treturn err\n",
+                "\tif err != nil {\n"
+                "\t\t// Kelevra (правка 10): под device.net.RLock сеть ждать нельзя — замок навсегда\n"
+                "\t\ttime.Sleep(time.Second)\n"
+                "\t\treturn err\n",
+            ),
+        ],
+    )
+    patch(
+        os.path.join(core, "transport", "wireguard", "endpoint.go"),
+        [
+            ('\t"os"\n\t"strings"\n', '\t"os"\n\t"strings"\n\t"sync"\n'),
+            (
+                "\tpauseCallback  *list.Element[pause.Callback]\n}",
+                "\tpauseCallback  *list.Element[pause.Callback]\n"
+                "\tstateAccess    sync.Mutex // Kelevra (правка 10): Down/Up/Close по одному\n}",
+            ),
+            (
+                "\tif e.device != nil {\n\t\te.device.Down()\n\t\te.device.Close()\n",
+                "\te.stateAccess.Lock()\n\tdefer e.stateAccess.Unlock()\n"
+                "\tif e.device != nil {\n\t\te.device.Down()\n\t\te.device.Close()\n",
+            ),
+            (
+                "\tcase pause.EventNetworkPause:\n"
+                "\t\te.device.Down()\n"
+                "\tcase pause.EventNetworkWake:\n"
+                "\t\te.device.Up()\n"
+                "\t}\n}",
+                "\tcase pause.EventNetworkPause, pause.EventNetworkWake:\n"
+                "\t\t// Kelevra (правка 10): не в потоке паузы — он держит её замок\n"
+                "\t\tgo e.updateNetworkPause()\n"
+                "\t}\n}\n"
+                "\n"
+                "func (e *Endpoint) updateNetworkPause() {\n"
+                "\te.stateAccess.Lock()\n"
+                "\tdefer e.stateAccess.Unlock()\n"
+                "\tif e.device == nil {\n"
+                "\t\treturn\n"
+                "\t}\n"
+                "\tif e.pause.IsNetworkPaused() {\n"
+                "\t\te.device.Down()\n"
+                "\t} else {\n"
+                "\t\te.device.Up()\n"
+                "\t}\n}",
+            ),
+        ],
+    )
+    print("взаимный замок «Дома» с паузой сети: правка наложена")
 
 
 if __name__ == "__main__":
