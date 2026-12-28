@@ -34,6 +34,15 @@ package xhttp
 //     Загруженное живое соединение отвечает на PING медленнее (ack стоит в очереди за
 //     данными), но байты по нему идут — такое не закрывается, сколько бы ни ждал ack.
 //
+//  5. (правка 11, 28.12.2026) Старый поток, в который приложение ПИШЕТ, проверяется так
+//     же: после записи от узла kelevraProbeNoResponse ни байта — PING. Раньше проверку
+//     заводил только новый поток, и Телеграм после тихой смерти линии слал запрос в своё
+//     прежнее соединение и ждал ошибку до ReadIdleTimeout + PingTimeout = 35 с (замер на
+//     стенде: 27 с), хотя новое соединение рядом открывалось сразу. Служебные кадры
+//     клиента (PING, WINDOW_UPDATE, SETTINGS) проверку не заводят, один PING — на всю
+//     пачку записей без ответа. Нашли одно мёртвое — остальные молчащие соединения пула
+//     проверяются тут же: линия у них общая.
+//
 // Без правки: мёртвое соединение — до ReadIdleTimeout + PingTimeout (45 + 10 с) после
 // последнего кадра. С правкой: поток на мёртвом соединении получает ошибку через
 // ≈ kelevraProbeNoResponse + kelevraProbePingTimeout = 7 с, а после простоя ≥ 10 с —
@@ -202,7 +211,7 @@ func (p *kelevraH2Pool) dialConn(call *kelevraH2Dial, ctx context.Context) {
 	var c *kelevraH2Conn
 	raw, err := p.dial(ctx)
 	if err == nil {
-		c = &kelevraH2Conn{Conn: raw, pool: p}
+		c = &kelevraH2Conn{Conn: raw, pool: p, tm: kelevraTimingsNow()}
 		c.touch()
 		var cc *http2.ClientConn
 		cc, err = p.t.NewClientConn(c) // при ошибке сам закрывает соединение
@@ -259,6 +268,7 @@ type kelevraH2Conn struct {
 	net.Conn
 	pool *kelevraH2Pool
 	cc   *http2.ClientConn // задан до того, как соединение попало в пул
+	tm   kelevraProbeTimings
 
 	readMono  atomic.Int64 // kelevraMono() последнего байта от узла
 	readWall  atomic.Int64 // то же стенными часами: сон телефона монотонные не считают
@@ -267,6 +277,8 @@ type kelevraH2Conn struct {
 	suspect   atomic.Bool  // проверка по зависшему потоку: новых потоков не давать
 	dead      atomic.Bool  // признано мёртвым и закрыто нами
 	closed    atomic.Bool  // Close уже звали (кто угодно)
+	writeMono atomic.Int64 // kelevraMono() последней записи приложения (не служебного кадра)
+	writeWait atomic.Bool  // таймер «ответили ли на запись» заведён
 }
 
 func (c *kelevraH2Conn) touch() {
@@ -280,6 +292,56 @@ func (c *kelevraH2Conn) Read(b []byte) (int, error) {
 		c.touch()
 	}
 	return n, err
+}
+
+// Write — кадры h2 к узлу. Запись приложения заводит ожидание ответа (правка 11).
+func (c *kelevraH2Conn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	if n > 0 && !kelevraServiceFrame(b) {
+		c.writeMono.Store(int64(kelevraMono()))
+		if c.writeWait.CompareAndSwap(false, true) {
+			time.AfterFunc(c.tm.noResponse, c.checkWrite)
+		}
+	}
+	return n, err
+}
+
+// kelevraServiceFrame — запись начинается со служебного кадра h2 (SETTINGS, PING,
+// WINDOW_UPDATE) или преамбулы: ответа приложению за ней не ждут. x/net сбрасывает
+// такие кадры отдельной записью; склеились с данными — проверку заведёт следующая
+// запись, а нет её — остаётся health check.
+func kelevraServiceFrame(b []byte) bool {
+	if len(b) < 9 {
+		return false
+	}
+	if string(b[:3]) == "PRI" {
+		return true
+	}
+	switch http2.FrameType(b[3]) {
+	case http2.FrameSettings, http2.FramePing, http2.FrameWindowUpdate:
+		return true
+	}
+	return false
+}
+
+// checkWrite — срок ответа на запись вышел. Байт от узла после записи был — всё живо.
+func (c *kelevraH2Conn) checkWrite() {
+	c.writeWait.Store(false)
+	if c.closed.Load() || c.dead.Load() || c.cc == nil {
+		return
+	}
+	wrote := time.Duration(c.writeMono.Load())
+	if time.Duration(c.readMono.Load()) >= wrote {
+		return
+	}
+	if left := c.tm.noResponse - (kelevraMono() - wrote); left > 0 {
+		// писали ещё раз, пока ждали: срок считаем от последней записи
+		if c.writeWait.CompareAndSwap(false, true) {
+			time.AfterFunc(left, c.checkWrite)
+		}
+		return
+	}
+	c.probe(kelevraKindWrite, c.tm, wrote, 0)
 }
 
 func (c *kelevraH2Conn) Close() error {
@@ -317,6 +379,8 @@ func (c *kelevraH2Conn) streamsBestEffort() int {
 const (
 	kelevraKindPreface    = "preface"
 	kelevraKindNoResponse = "no-response"
+	kelevraKindWrite      = "write"
+	kelevraKindSibling    = "sibling"
 )
 
 // kelevraProbeTimings — сроки проверки, снятые в начале потока (пакетные
@@ -325,6 +389,14 @@ type kelevraProbeTimings struct {
 	noResponse  time.Duration
 	pingTimeout time.Duration
 	deadSilence time.Duration
+}
+
+func kelevraTimingsNow() kelevraProbeTimings {
+	return kelevraProbeTimings{
+		noResponse:  kelevraProbeNoResponse,
+		pingTimeout: kelevraProbePingTimeout,
+		deadSilence: kelevraDeadSilence,
+	}
 }
 
 // probe — PING-проверка соединения. false — соединение признано мёртвым и закрыто
@@ -397,9 +469,14 @@ wait:
 	}
 	streams := c.streamsBestEffort()
 	var why string
-	if kind == kelevraKindPreface {
+	switch kind {
+	case kelevraKindPreface:
 		why = "new stream after " + idleBefore.Round(100*time.Millisecond).String() + " idle"
-	} else {
+	case kelevraKindWrite:
+		why = "no answer to write " + (sent - streamStart).Round(100*time.Millisecond).String()
+	case kelevraKindSibling:
+		why = "another connection just died"
+	default:
 		why = "stream without response " + (sent - streamStart).Round(100*time.Millisecond).String()
 	}
 	c.pool.log.Info("kelevra h2: connection to ", c.Conn.RemoteAddr(), " dead: ", why,
@@ -407,7 +484,23 @@ wait:
 		", peer silent ", silence.Round(100*time.Millisecond),
 		", streams ", streams, "; closing")
 	c.cc.Close() // все потоки соединения сразу получают ошибку
+	if kind != kelevraKindSibling {
+		c.pool.probeSilent(c)
+	}
 	return false
+}
+
+// probeSilent — одно соединение умерло: молчащие соседи проверяются сразу, не дожидаясь
+// своей записи или health check (линия до узла у них общая).
+func (p *kelevraH2Pool) probeSilent(died *kelevraH2Conn) {
+	p.access.Lock()
+	conns := append([]*kelevraH2Conn(nil), p.conns...)
+	p.access.Unlock()
+	for _, c := range conns {
+		if c != died && c.silence() >= c.tm.noResponse {
+			go c.probe(kelevraKindSibling, c.tm, kelevraMono(), 0)
+		}
+	}
 }
 
 // kelevraStreamWatch — надзор за одним потоком на соединении пула (от GotConn до
@@ -429,12 +522,8 @@ func kelevraWatchStream(conn net.Conn, waitResponse bool) *kelevraStreamWatch {
 		return nil
 	}
 	w := &kelevraStreamWatch{
-		c: c,
-		tm: kelevraProbeTimings{
-			noResponse:  kelevraProbeNoResponse,
-			pingTimeout: kelevraProbePingTimeout,
-			deadSilence: kelevraDeadSilence,
-		},
+		c:     c,
+		tm:    kelevraTimingsNow(),
 		start: kelevraMono(),
 		done:  make(chan struct{}),
 	}
